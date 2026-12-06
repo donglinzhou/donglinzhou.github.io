@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>M4的模型架构</title>
-  <meta name="description" content="从输入、MSA2、MoE 到 tensor 形状，系统拆解 MiniMax-M4 的模型架构设计与设计动机。">
+  <meta name="description" content="以 model-system co-design 为主线，拆解 MiniMax-M4 的架构动机、MSA2 设计与工程收益。">
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
   <link rel="stylesheet" href="/assets/css/blog.css">
   <script>
@@ -42,22 +42,28 @@ window.MathJax = {
         <span>|</span>
         <span>2026-12-06</span>
         <span>|</span>
-        <a class="tag" href="/blog/tag.html#minimax">MiniMax</a><a class="tag blue" href="/blog/tag.html#architecture">Architecture</a><a class="tag gray" href="/blog/tag.html#sparse-attention">Sparse Attention</a><a class="tag" href="/blog/tag.html#moe">MoE</a><a class="tag gray" href="/blog/tag.html#multimodal">Multimodal</a>
+        <a class="tag" href="/blog/tag.html#minimax">MiniMax</a><a class="tag blue" href="/blog/tag.html#architecture">Architecture</a><a class="tag gray" href="/blog/tag.html#sparse-attention">Sparse Attention</a><a class="tag" href="/blog/tag.html#model-system-codesign">Model-System Co-design</a>
       </div>
-      <div class="toc"><h3>目录</h3><ol><li><a href="#goal">设计目标</a></li><li><a href="#overview">整体架构</a></li><li><a href="#input">输入侧：文本与视觉</a></li><li><a href="#msa2">MSA2：先检索，再计算</a></li><li><a href="#moe">MoE：容量与激活成本解耦</a></li><li><a href="#shapes">Tensor 形状速查表</a></li><li><a href="#why">每个设计解决了什么问题</a></li><li><a href="#takeaways">我的读后感</a></li><li><a href="#reference">参考来源</a></li></ol></div>
+      <div class="toc"><h3>目录</h3><ol><li><a href="#goal">设计目标</a></li><li><a href="#overview">整体架构</a></li><li><a href="#msa2">MSA2 的四个设计</a></li><li><a href="#codesign">为什么是 model-system co-design</a></li><li><a href="#reference">参考来源</a></li></ol></div>
       <div class="article-body">
 <blockquote>
-  <strong>一句话：</strong>MiniMax-M4 不是把 Transformer 简单堆大，而是把“输入如何变成 token、注意力如何筛选历史、模型容量如何控制”这三件事重新设计了一遍。
+  <strong>一句话：</strong>MiniMax-M4 的架构重点，不是把 Transformer 堆大，而是把模型结构、KV cache、kernel、检索和调度放进同一张设计图里。
 </blockquote>
 
-<h2 id="goal">1. 设计目标：先把问题说清楚</h2>
-<p>MiniMax-M4 面对的是三个同时发生的问题：</p>
+<h2 id="goal">1. 设计目标：先讲清楚它要解决什么</h2>
+<p>MiniMax-M4 要同时面对三个问题：</p>
 <ol>
 <li><strong>超长上下文：</strong>1M token 上下文意味着 KV cache 和注意力计算都不能按传统方式线性堆上去。</li>
 <li><strong>超大模型容量：</strong>2.74T 总参数，但每次前向只希望激活 66B，避免推理和训练成本失控。</li>
-<li><strong>原生多模态：</strong>文本、图像和视频要在同一条序列里被同一个 decoder 处理，而不是外接一个视觉模块。</li>
+<li><strong>原生多模态：</strong>文本、图像和视频要在同一条序列里被同一个 decoder 处理。</li>
 </ol>
-<p>所以 M4 的架构设计不是“一个模块创新”，而是把<strong>输入压缩、稀疏注意力、MoE 路由和系统调度</strong>放在同一张设计图里考虑。</p>
+<p>这三个问题都不是单纯的“模型结构问题”。它们同时牵涉：</p>
+<ul>
+<li><strong>存储：</strong>KV cache 放在哪里、读多少、怎么压缩。</li>
+<li><strong>计算：</strong>矩阵计算和 softmax 哪个更贵、kernel 能不能吃满算力。</li>
+<li><strong>调度：</strong>索引计算、TopK 选择和 KV prefetch 能不能和主计算重叠。</li>
+</ul>
+<p>所以 M4 的重点不是“某个模块很聪明”，而是<strong>model and system co-design</strong>：模型结构的选择，要同时服务算法表达和系统效率。</p>
 
 <h2 id="overview">2. 整体架构：先看数据怎么流</h2>
 <figure>
@@ -68,9 +74,10 @@ window.MathJax = {
 <ol>
 <li><strong>文本 token 化：</strong>文本先变成 token id，再通过 embedding 层变成连续向量。</li>
 <li><strong>视觉 token 化：</strong>图像或视频经过 MiniMax ViT，输出视觉 embedding，再和文本 embedding 拼在同一条序列里。</li>
-<li><strong>经过 68 层 decoder：</strong>每层先做 MSA2 稀疏注意力，再做 dense FFN 或 MoE。</li>
+<li><strong>经过 68 层 decoder：</strong>每层先做 MSA2 稀疏注意力，再做 FFN 或 MoE。</li>
 <li><strong>输出下一个 token：</strong>最后一层 hidden state 经过 norm 和 LM head，变成词表上的 logits。</li>
 </ol>
+<p>值得强调的一点是：<strong>M4 的所有 attention 层都使用 MSA2</strong>，而不是只在长上下文阶段打开。</p>
 <p>如果只看主干，前向过程可以写成：</p>
 <pre><code>x = concat([text_embedding, visual_embedding])
 
@@ -80,32 +87,10 @@ for layer in range(68):
 
 logits = LM_head(FinalNorm(x))
 </code></pre>
-<p>值得注意的是，M4 的所有 attention 层都使用 MSA2，而不是只在长上下文阶段打开。</p>
-<p>这看起来仍是标准 Transformer。真正的差异藏在<strong>MSA2</strong>和<strong>MoE 路由</strong>里。</p>
+<p>这看起来仍是标准 Transformer。真正的差异藏在 <strong>MSA2</strong> 里。</p>
 
-<h2 id="input">3. 输入侧：文本与视觉如何统一</h2>
-<p>M4 是原生多模态模型，文本和视觉最终都会变成同一条 decoder 序列。</p>
-
-<h3>3.1 文本输入</h3>
-<p>文本路径是标准的：</p>
-<pre><code>text ids: [B, T_text]
-    → embedding lookup
-    → text embeddings: [B, T_text, D]
-</code></pre>
-<p>真实模型中 $D=7168$。</p>
-
-<h3>3.2 视觉输入</h3>
-<p>视觉路径做了两层压缩：</p>
-<ol>
-<li><strong>时间压缩：</strong>连续两帧合成一个 compressed frame；静态图片则复制成两份，统一成同一套处理逻辑。</li>
-<li><strong>空间压缩：</strong>在 ViT 输出后做 2×2 spatial merge，把四个相邻 patch 合成一个 visual token。</li>
-</ol>
-<p>最终，一个 visual token 对应原图中的一个 28×28 区域。对图像是 4× 压缩；对完整视频帧对是 8× 压缩。</p>
-<p>视觉编码器本身使用 MiniMax ViT，配合 3D RoPE 表达时间、高度和宽度三个轴上的相对位置。动态分辨率输入会被缩放到合适大小，并把高度和宽度对齐到 28 的倍数，方便后续 patch 和 merge。</p>
-<p>这些视觉 token 和文本 token 最终共享同一套 1D 位置编码，进入同一个 decoder。</p>
-
-<h2 id="msa2">4. MSA2：先检索，再计算</h2>
-<p>MSA2 是 M4 架构里最核心的部分。它的思路可以概括为一句话：</p>
+<h2 id="msa2">3. MSA2 的四个设计</h2>
+<p>MSA2 的核心可以概括为：</p>
 <blockquote>
   <strong>先用一个轻量的 Index Branch 选出相关的 KV block，再让 Main Branch 只在这些 block 里做精确 softmax attention。</strong>
 </blockquote>
@@ -117,8 +102,10 @@ logits = LM_head(FinalNorm(x))
 <li><strong>Indexer lookahead</strong>：提前两层计算索引，把“选哪些 block”变成可流水线化的任务。</li>
 </ol>
 
-<h3>4.1 Shared-KV MQA：把 KV cache 变薄</h3>
-<p>传统多头注意力里，每个 head 都有自己的 K/V。M4 反过来：128 个 query head 共享同一份 key 和 value。每个 token 在每一层只缓存一个 256 维向量 $c_j$，而不是为每个 head 各存一份。</p>
+<h3>3.1 Shared-KV MQA：把 KV cache 变薄</h3>
+<p><strong>为什么这样设计？</strong></p>
+<p>长上下文下，传统多头注意力要为每个 head 各存一份 K/V。KV cache 会随 head 数和上下文长度线性膨胀，而且多头之间的重复读会降低 kernel 的数据复用效率。M4 反过来：128 个 query head 共享同一份 key 和 value，每个 token 在每一层只缓存一个 256 维向量 $c_j$。</p>
+<p><strong>具体怎么做？</strong></p>
 <p>这个 $c_j$ 会被切成两半：</p>
 $$
 c_j = [c_j^R; c_j^N], \quad
@@ -130,10 +117,19 @@ $$
 <li><strong>K 是 256 维</strong>：由旋转部分和非旋转部分拼接而成。</li>
 <li><strong>V 是 192 维</strong>：只使用非旋转部分。</li>
 </ul>
-<p>为什么 value 不跟着旋转？因为如果 value 直接复用完整 rotated key，attention 输出会带上绝对位置信息；要用 inverse rotation 去抵消，又会遇到 BF16/FP8 下的数值误差。M4 干脆让 value 只使用非旋转子空间，从结构上把这个问题关掉。</p>
+<p><strong>带来什么好处？</strong></p>
+<ul>
+<li><strong>KV cache 变薄：</strong>每层每 token 只存一份 256 维向量，而不是每个 head 各存一份。</li>
+<li><strong>算术密度提高：</strong>多个 query head 可以复用同一份 KV，矩阵计算更容易吃满算力。</li>
+<li><strong>避免 value 的位置误差：</strong>value 不旋转，就不需要 inverse rotation，也就避开 BF16/FP8 下的舍入误差。</li>
+</ul>
+<p>换句话说，这个设计不是单纯为了省内存，而是同时改了<strong>存储形态</strong>和<strong>kernel 的计算形态</strong>。</p>
 
-<h3>4.2 Fine-grained block-sparse attention：不是全看，而是挑着看</h3>
-<p>MSA2 把因果上下文切成一个个 16-token block。对每个 query，Index Branch 选出 128 个最相关的 block。Main Branch 只在这些 block 里做精确 attention，公式可以写成：</p>
+<h3>3.2 Fine-grained block-sparse attention：不是全看，而是挑着看</h3>
+<p><strong>为什么这样设计？</strong></p>
+<p>1M token 上下文下，最直接的问题是：如果每个 query 都看所有历史 token，计算和 KV 读取都会失控。但如果只用 token-level 稀疏，又会造成严重的索引和 I/O 碎片化。M4 选择了中间点：把上下文切成 16-token 的连续 block。</p>
+<p><strong>具体怎么做？</strong></p>
+<p>对每个 query，Index Branch 选出 128 个最相关的 block。Main Branch 只在这些 block 里做精确 attention，公式可以写成：</p>
 $$
 o_{h,i} =
 \sum_{j \in S_i}
@@ -144,78 +140,63 @@ o_{h,i} =
 v_j
 $$
 <p>其中 $S_i$ 就是第 $i$ 个 query 选中的 token 集合。</p>
-<p>这个设计的直觉是：<strong>长上下文真正需要的，往往不是“看见所有 token”，而是“准确看见相关 token”。</strong> 16-token block 比 128-token block 更细，能减少“为了一个有用 token 顺带看一堆无关 token”的浪费；但也没细到 1 token 一块，否则检索和 I/O 会变得碎片化。</p>
+<p>每个 query 的注意力预算是：</p>
+$$
+128 \text{ blocks} \times 16 \text{ tokens/block} = 2048 \text{ tokens}
+$$
+<p><strong>带来什么好处？</strong></p>
+<ul>
+<li><strong>计算可控：</strong>不管上下文多长，每个 query 的注意力预算固定在 2048 token。</li>
+<li><strong>选择更细：</strong>16-token block 比 128-token block 更细，减少“为了一个有用 token 顺带看一堆无关 token”的浪费。</li>
+<li><strong>I/O 友好：</strong>连续 block 对应连续内存段，比 token-level 更适合硬件读取和 SSD/HBM 传输。</li>
+</ul>
+<p>所以，block size 不是随便选的：它同时服务于<strong>算法粒度</strong>和<strong>存储/传输粒度</strong>。</p>
 
-<h3>4.3 Compressed multi-head indexer：负责“选哪块”</h3>
+<h3>3.3 Compressed multi-head indexer：负责“选哪块”</h3>
+<p><strong>为什么这样设计？</strong></p>
+<p>既然 Main Branch 只算被选中的 block，那“怎么选”就成了新的瓶颈。如果索引器本身太贵，或者只学出一种检索模式，稀疏注意力就会退化。M4 的做法是：用 16 个 index query head 和 1 个 index key head，学习多种检索模式，同时压缩 index key。</p>
+<p><strong>具体怎么做？</strong></p>
 <p>Index Branch 自己有 16 个 query head，对应 1 个 key head，维度是 128。它做的事情更像一个检索器：为每个 query 打分，判断哪些 block 值得被 Main Branch 计算。</p>
-<p>为了让 128 个 Main Branch query head 共享同一个 block 选择，Index Branch 不需要 128 个 head；它用 16 个检索模式来代表不同 query head 的偏好。同时，连续 4 个 index key 会被压缩成一个代表 key，用来降低索引侧的计算和存储。</p>
-<p>这样既保留了检索模式的多样性，也避免索引计算本身变成新的瓶颈。</p>
+<p>为了让 128 个 Main Branch query head 共享同一个 block 选择，Index Branch 不需要 128 个 head；它用 16 个检索模式代表不同 query head 的偏好。同时，连续 4 个 index key 会被压缩成一个代表 key，用来降低索引侧的计算和存储。</p>
+<p><strong>带来什么好处？</strong></p>
+<ul>
+<li><strong>保留检索多样性：</strong>16 个 head 能表达不同的检索偏好，不是单一模式。</li>
+<li><strong>降低索引成本：</strong>4× key 压缩让索引侧的 GEMM 和 cache 都更便宜。</li>
+<li><strong>避免共享选择太粗：</strong>128 个 Main Branch query head 不必各自选 block，但仍能通过 16 种模式获得多样性。</li>
+</ul>
+<p>这一步的重点是：把“检索”从一个附属步骤，变成一个<strong>可控成本</strong>的独立模块。</p>
 
-<h3>4.4 Indexer lookahead：把检索提前</h3>
-<p>最后一个细节是：第 $n$ 层的 Main Branch 用第 $n$ 层的输入，但第 $n$ 层的 Index Branch 用第 $n-2$ 层的 pre-MoE 状态：</p>
+<h3>3.4 Indexer lookahead：把检索提前</h3>
+<p><strong>为什么这样设计？</strong></p>
+<p>即使选出了正确的 block，如果索引计算和 KV 搬运都发生在主计算的关键路径上，系统仍然会被 IO 卡住。M4 的做法是：让索引提前算，让 KV prefetch 和主计算重叠。</p>
+<p><strong>具体怎么做？</strong></p>
+<p>第 $n$ 层的 Main Branch 用第 $n$ 层的输入，但第 $n$ 层的 Index Branch 用第 $n-2$ 层的 pre-MoE 状态：</p>
 $$
 x_n^I = \operatorname{RMSNorm}(x'_{n-2})
 $$
-<p>这相当于提前两层做检索。好处是，当真正要用这些 block 的时候，KV 已经被 prefetch 好了，系统不用等检索结果出来再开始搬数据。</p>
-<p>前两层没有足够的 lookahead 空间，所以正常计算；从第 3 层开始，索引和主计算就可以重叠起来。</p>
-
-<h2 id="moe">5. MoE：容量与激活成本解耦</h2>
-<p>M4 的 decoder 共 68 层，前 4 层是 dense FFN，后面是 MoE。MoE 有 384 个 routed expert，加 1 个 shared expert，每个文本 token 选 top-4。</p>
-<p>这带来的效果是：</p>
+<p>这相当于提前两层做检索。前两层没有足够的 lookahead 空间，所以正常计算；从第 3 层开始，索引和主计算就可以重叠起来。</p>
+<p><strong>带来什么好处？</strong></p>
 <ul>
-<li><strong>总参数很大</strong>：2.74T，提供足够的模型容量。</li>
-<li><strong>每次激活很小</strong>：66B，控制训练和推理成本。</li>
-<li><strong>前 4 层 dense</strong>：为早期表征提供稳定、非路由的处理。</li>
+<li><strong>隐藏延迟：</strong>索引计算可以和 MoE 的专家通信重叠。</li>
+<li><strong>提前搬运 KV：</strong>当 Main Branch 真正要用这些 block 时，数据已经准备好。</li>
+<li><strong>把调度变成架构的一部分：</strong>lookahead 不是事后优化，而是直接写进模型的数据流里。</li>
 </ul>
-<p>文本 token 和视觉 token 的路由方式不同：文本用 token-level top-k，视觉用 block-wise expert-choice，避免视觉 token 因相似性过高而集中到少数专家上。</p>
 
-<h2 id="shapes">6. Tensor 形状速查表</h2>
+<h2 id="codesign">4. 为什么这是 model-system co-design</h2>
+<p>如果把 MSA2 的四个设计放在一起看，会发现它们不是四个孤立技巧，而是一组互相支撑的工程选择：</p>
 <table>
-<thead><tr><th>对象</th><th>形状</th><th>说明</th></tr></thead>
+<thead><tr><th>设计</th><th>模型侧作用</th><th>系统侧作用</th></tr></thead>
 <tbody>
-<tr><td>text token ids</td><td>$[B, T_{\text{text}}]$</td><td>离散 token id</td></tr>
-<tr><td>text embeddings</td><td>$[B, T_{\text{text}}, D]$</td><td>$D=7168$</td></tr>
-<tr><td>visual embeddings</td><td>$[B, T_{\text{vision}}, D]$</td><td>视觉路径输出</td></tr>
-<tr><td>decoder input</td><td>$[B, T_{\text{text}}+T_{\text{vision}}, D]$</td><td>文本和视觉拼接</td></tr>
-<tr><td>shared cache $c_j$</td><td>$[B, T, 256]$</td><td>每 token 每层只存这一份</td></tr>
-<tr><td>Main Branch query</td><td>$[B, 128, T, 256]$</td><td>128 个 query head</td></tr>
-<tr><td>Main Branch key</td><td>$[B, 1, T, 256]$</td><td>共享 KV</td></tr>
-<tr><td>Main Branch value</td><td>$[B, 1, T, 192]$</td><td>只使用非旋转部分</td></tr>
-<tr><td>selected blocks</td><td>$128 \times 16$</td><td>每个 query 的注意力预算是 2048 token</td></tr>
-<tr><td>logits</td><td>$[B, T, V]$</td><td>最终词表分布</td></tr>
+<tr><td>Shared-KV MQA</td><td>让 128 个 query head 共享同一份 KV 表示</td><td>减少 KV cache，提高数据复用和算术密度</td></tr>
+<tr><td>Rotary-free value</td><td>避免 value 携带绝对位置信息</td><td>避开 BF16/FP8 下的 inverse rotation 误差</td></tr>
+<tr><td>16-token block</td><td>让稀疏选择更细、更准</td><td>保持连续内存段，降低 I/O 碎片化</td></tr>
+<tr><td>Compressed multi-head indexer</td><td>学习多种检索模式</td><td>压缩 index key，控制索引计算和缓存</td></tr>
+<tr><td>Indexer lookahead</td><td>让索引输入提前两层</td><td>和 MoE 通信、KV prefetch 重叠</td></tr>
 </tbody>
 </table>
+<p>这才是 M4 最值得注意的地方：<strong>它不是先设计一个模型，再让系统去补救；而是把 cache、kernel、IO 和调度直接写进模型结构里。</strong></p>
 
-<h2 id="why">7. 每个设计解决了什么问题</h2>
-<table>
-<thead><tr><th>设计</th><th>直接解决的问题</th><th>带来的好处</th></tr></thead>
-<tbody>
-<tr><td>Shared-KV MQA</td><td>KV cache 太大、多头重复存储</td><td>每层每 token 只存一份 256 维 cache，并提高 KV 复用</td></tr>
-<tr><td>Rotary-free value</td><td>value 旋转后引入绝对位置和数值误差</td><td>避免 inverse rotation，在 BF16/FP8 下更稳</td></tr>
-<tr><td>16-token block</td><td>大 block 粗糙、token-level 太碎</td><td>选择更细，同时保持连续内存和 I/O 友好</td></tr>
-<tr><td>128 个 block</td><td>长上下文计算不可控</td><td>固定 2048-token 注意力预算</td></tr>
-<tr><td>16 个 index heads</td><td>索引需要多样性，但不能太贵</td><td>用少量检索模式代表 128 个 query head 的偏好</td></tr>
-<tr><td>4× index key 压缩</td><td>索引计算和缓存仍然偏贵</td><td>降低索引侧存储和 GEMM 开销</td></tr>
-<tr><td>2-layer lookahead</td><td>索引和 KV 搬运在关键路径上</td><td>提前选出 block，可以和主计算重叠</td></tr>
-<tr><td>MoE top-4 + shared expert</td><td>容量和激活成本冲突</td><td>2.74T 总参数，66B 激活参数</td></tr>
-<tr><td>视觉 2×2 merge</td><td>视觉 token 太多</td><td>一个 28×28 区域变成一个 visual token</td></tr>
-<tr><td>前 4 层 dense</td><td>早期表征需要稳定</td><td>先做非路由的 dense FFN，再进入 MoE</td></tr>
-</tbody>
-</table>
-<p>这些设计不是彼此孤立的技巧，而是一组互相配合的工程选择：<strong>Shared-KV 让小 block 可行，小 block 让稀疏选择更准，Indexer lookahead 让这些 block 可以提前搬进计算路径，MoE 再把容量和激活成本分开。</strong></p>
-
-<h2 id="takeaways">8. 我的读后感</h2>
-<p>读完架构部分，我最喜欢的不是某个单独模块，而是这几个设计之间的配合：</p>
-<ul>
-<li><strong>KV 变薄</strong>：Shared-KV MQA 让长上下文的缓存从“多头各自存”变成“所有 query head 共享一份”。</li>
-<li><strong>注意力变细</strong>：16-token block 让稀疏选择更准，不像大 block 那样一选就是一大段。</li>
-<li><strong>检索提前</strong>：lookahead 让索引计算和 KV 搬运可以重叠。</li>
-<li><strong>视觉也在压缩</strong>：从两帧到一帧，再到 2×2 merge，视觉 token 数被主动压下来。</li>
-<li><strong>容量和成本解耦</strong>：MoE 让模型拥有 2.74T 参数，但每次只激活 66B。</li>
-</ul>
-<p>所以，M4 的模型架构不是靠一个孤立的技巧取胜，而是把<strong>记忆压缩、稀疏检索、算子密度和系统调度</strong>放在一起考虑。这也是我觉得它值得细读的原因。</p>
-
-<h2 id="reference">9. 参考来源</h2>
+<h2 id="reference">5. 参考来源</h2>
 <ul>
 <li><a href="https://github.com/MiniMax-AI/MiniMax-M4/blob/main/docs/MiniMax_M4_Technical_Report.pdf">MiniMax-M4 Technical Report</a></li>
 </ul>
