@@ -80,6 +80,7 @@ for layer in range(68):
 
 logits = LM_head(FinalNorm(x))
 </code></pre>
+<p>值得注意的是，M4 的所有 attention 层都使用 MSA2，而不是只在长上下文阶段打开。</p>
 <p>这看起来仍是标准 Transformer。真正的差异藏在<strong>MSA2</strong>和<strong>MoE 路由</strong>里。</p>
 
 <h2 id="input">3. 输入侧：文本与视觉如何统一</h2>
