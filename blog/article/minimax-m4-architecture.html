@@ -157,6 +157,7 @@ $$
 <p>既然 Main Branch 只算被选中的 block，那“怎么选”就成了新的瓶颈。如果索引器本身太贵，或者只学出一种检索模式，稀疏注意力就会退化。M4 的做法是：用 16 个 index query head 和 1 个 index key head，学习多种检索模式，同时压缩 index key。</p>
 <p><strong>具体怎么做？</strong></p>
 <p>Index Branch 自己有 16 个 query head，对应 1 个 key head，维度是 128。它做的事情更像一个检索器：为每个 query 打分，判断哪些 block 值得被 Main Branch 计算。</p>
+<p>这里要特别区分：这 16 个是 <strong>Index Branch 的检索 head</strong>，不是 Main Branch 的 16 个 attention head。TopK 选出的 128 个 block，会被 Main Branch 的 128 个 query head 共享。</p>
 <p>为了让 128 个 Main Branch query head 共享同一个 block 选择，Index Branch 不需要 128 个 head；它用 16 个检索模式代表不同 query head 的偏好。同时，连续 4 个 index key 会被压缩成一个代表 key，用来降低索引侧的计算和存储。</p>
 <p><strong>带来什么好处？</strong></p>
 <ul>
